@@ -1,5 +1,1 @@
--- 语法格式：
-ALTER SYSTEM KILL SESSION 'sid,serial#' IMMEDIATE;
-
--- 示例（假设查出的 SID 为 123，SERIAL# 为 4567）：
-ALTER SYSTEM KILL SESSION '123,4567' IMMEDIATE;
+帳票については、指摘内容に基づきエビデンスを追加しました。件数表については、本処理では出力されません。
