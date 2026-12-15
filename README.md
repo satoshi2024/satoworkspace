@@ -34,6 +34,7 @@ YELLOW_FILL = PatternFill(fill_type="solid", fgColor="FFFF00")
 GREY_FILL = PatternFill(fill_type="solid", fgColor="808080")
 RED_RGB = "FFFF0000"
 BLACK_RGB = "FF000000"
+GREY_RGB = "FF808080"
 
 # Mapping from Sheet2 Col C letter -> (target_col_index, label)
 COLUMN_MAPPING_OPTIONS: list[tuple[str, int, str]] = [
@@ -131,19 +132,51 @@ def build_diff_runs(old_text: str, new_text: str) -> list[tuple[str, bool]]:
     return merged
 
 
-def _is_white_font(font: Font | None) -> bool:
+def _is_white_font(font: Font | InlineFont | None) -> bool:
     """Return True if font color is white (used to hide repeated sub-row text)."""
     if font is None or font.color is None:
         return False
     color = font.color
     if color.type == "rgb":
-        return str(color.rgb or "").upper().endswith("FFFFFF")
+        hex_rgb = str(color.rgb or "").strip()
+        if len(hex_rgb) >= 6:
+            try:
+                r = int(hex_rgb[-6:-4], 16)
+                g = int(hex_rgb[-4:-2], 16)
+                b = int(hex_rgb[-2:], 16)
+                return r >= 245 and g >= 245 and b >= 245
+            except ValueError:
+                return False
+        return False
     if color.type == "theme":
         tint = float(color.tint) if isinstance(color.tint, (int, float)) else 0.0
         return color.theme == 0 and tint >= -0.05
     if color.type == "indexed":
         return color.indexed in (1, 9)
     return False
+
+
+def _mask_white_font_for_grey_bg(cell: openpyxl.cell.cell.Cell) -> None:
+    """Change hidden white fonts to matching grey so they stay invisible on grey rows."""
+    if isinstance(cell, MergedCell):
+        return
+    if _is_white_font(cell.font):
+        new_font = copy(cell.font)
+        new_font.color = GREY_RGB
+        cell.font = new_font
+    if isinstance(cell.value, CellRichText):
+        changed = False
+        new_blocks: list[TextBlock | str] = []
+        for item in cell.value:
+            if isinstance(item, TextBlock) and _is_white_font(item.font):
+                new_ifont = copy(item.font)
+                new_ifont.color = GREY_RGB
+                new_blocks.append(TextBlock(new_ifont, item.text))
+                changed = True
+            else:
+                new_blocks.append(item)
+        if changed:
+            cell.value = CellRichText(new_blocks)
 
 
 def get_merge_map(
@@ -880,7 +913,9 @@ def process_workbook(
                 else:
                     filled_cells.add((r, col_idx))
         for mr, mc in filled_cells:
-            target_ws.cell(mr, mc).fill = copy(GREY_FILL)
+            cell = target_ws.cell(mr, mc)
+            cell.fill = copy(GREY_FILL)
+            _mask_white_font_for_grey_bg(cell)
 
     log(f"Step B 完成: 已对 {len(deleted_ids_done)} 个删除 ID (共 {deleted_rows_count} 行) 的 F～M 列涂灰")
 
