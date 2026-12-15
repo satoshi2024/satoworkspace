@@ -35,6 +35,7 @@ GREY_FILL = PatternFill(fill_type="solid", fgColor="808080")
 RED_RGB = "FFFF0000"
 BLACK_RGB = "FF000000"
 GREY_RGB = "FF808080"
+EXCEL_MAX_ROW = 1048576
 
 # Mapping from Sheet2 Col C letter -> (target_col_index, label)
 COLUMN_MAPPING_OPTIONS: list[tuple[str, int, str]] = [
@@ -526,9 +527,10 @@ def insert_row_safely(
     if ws.auto_filter and ws.auto_filter.ref:
         min_col, min_row, max_col, max_row = range_boundaries(ws.auto_filter.ref)
         if max_row >= insert_idx:
+            new_max_row = min(EXCEL_MAX_ROW, max_row + 1)
             ws.auto_filter.ref = (
                 f"{get_column_letter(min_col)}{min_row}:"
-                f"{get_column_letter(max_col)}{max_row + 1}"
+                f"{get_column_letter(max_col)}{new_max_row}"
             )
 
     if ws.data_validations and ws.data_validations.dataValidation:
@@ -540,21 +542,24 @@ def insert_row_safely(
                 if rng.min_row is None or rng.max_row is None:
                     new_sqref.add(rng)
                 elif rng.min_row >= insert_idx:
+                    new_min_row = min(EXCEL_MAX_ROW, rng.min_row + 1)
+                    new_max_row = min(EXCEL_MAX_ROW, rng.max_row + 1)
                     new_sqref.add(
                         CellRange(
                             min_col=rng.min_col,
-                            min_row=rng.min_row + 1,
+                            min_row=new_min_row,
                             max_col=rng.max_col,
-                            max_row=rng.max_row + 1,
+                            max_row=new_max_row,
                         )
                     )
                 elif rng.min_row < insert_idx <= rng.max_row + 1:
+                    new_max_row = min(EXCEL_MAX_ROW, rng.max_row + 1)
                     new_sqref.add(
                         CellRange(
                             min_col=rng.min_col,
                             min_row=rng.min_row,
                             max_col=rng.max_col,
-                            max_row=rng.max_row + 1,
+                            max_row=new_max_row,
                         )
                     )
                 else:
