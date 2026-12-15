@@ -9,6 +9,7 @@ Processes a workbook containing:
 from __future__ import annotations
 
 import difflib
+import math
 import os
 import re
 import threading
@@ -128,6 +129,21 @@ def build_diff_runs(old_text: str, new_text: str) -> list[tuple[str, bool]]:
         else:
             merged.append((seg, is_red))
     return merged
+
+
+def _is_white_font(font: Font | None) -> bool:
+    """Return True if font color is white (used to hide repeated sub-row text)."""
+    if font is None or font.color is None:
+        return False
+    color = font.color
+    if color.type == "rgb":
+        return str(color.rgb or "").upper().endswith("FFFFFF")
+    if color.type == "theme":
+        tint = float(color.tint) if isinstance(color.tint, (int, float)) else 0.0
+        return color.theme == 0 and tint >= -0.05
+    if color.type == "indexed":
+        return color.indexed in (1, 9)
+    return False
 
 
 def get_merge_map(
@@ -301,12 +317,14 @@ def scan_target_sheet(
         e_bounds = merge_map.get((r, 5))
         if e_bounds is not None:
             is_e_anchor = r == e_bounds[1]
-            e_raw = normalize_text(ws.cell(e_bounds[1], e_bounds[0]).value).strip()
+            e_cell = ws.cell(e_bounds[1], e_bounds[0])
         else:
             is_e_anchor = True
-            e_raw = normalize_text(ws.cell(r, 5).value).strip()
+            e_cell = ws.cell(r, 5)
+        e_raw = normalize_text(e_cell.value).strip()
+        e_is_white = _is_white_font(e_cell.font)
 
-        if is_e_anchor and e_raw:
+        if is_e_anchor and e_raw and not (e_is_white and current_block is not None):
             e_norm = normalize_func_name(e_raw, nfkc=False)
             e_nfkc = normalize_func_name(e_raw, nfkc=True)
             if current_block is not None and current_block["norm"] == e_norm:
@@ -322,7 +340,7 @@ def scan_target_sheet(
                 }
                 func_blocks.append(current_block)
         elif current_block is not None:
-            if nid or (e_bounds is not None and e_raw):
+            if nid or (e_bounds is not None and e_raw) or e_is_white:
                 current_block["end_row"] = r
 
         if current_block is not None and nid:
@@ -619,37 +637,87 @@ def _copy_base_row_style(
     straddled_cols: set[int],
     max_col: int,
 ) -> None:
-    """Copy base styles (fonts, borders, alignments; fills for A/B) to target_row."""
+    """Copy base styles (black font, borders, alignments; fills for A/B) to target_row."""
     for c_idx in range(1, max_col + 1):
         if c_idx in straddled_cols:
             continue
         dst = ws.cell(target_row, c_idx)
+        font_name = "Meiryo UI"
+        font_size: float | int = 10
         if template_row is not None:
             src = ws.cell(template_row, c_idx)
             if src.has_style:
-                dst.font = copy(src.font)
+                if src.font:
+                    font_name = src.font.name or "Meiryo UI"
+                    font_size = src.font.size or 10
                 dst.border = copy(src.border)
                 dst.alignment = copy(src.alignment)
                 if c_idx in (1, 2):
                     dst.fill = copy(src.fill)
+        dst.font = Font(
+            name=font_name,
+            size=font_size,
+            bold=False,
+            italic=False,
+            color=BLACK_RGB,
+        )
         if c_idx in (4, 5, 7, 8, 9, 10):
             align = copy(dst.alignment) if dst.alignment else Alignment()
             align.wrap_text = True
+            if not align.vertical:
+                align.vertical = "top"
             dst.alignment = align
 
 
-def _estimate_row_height(values: dict[int, object]) -> float:
-    """Estimate readable row height from wrapped text in Col G and Col J."""
+def _display_width(text: str) -> float:
+    """Compute East-Asian-aware display width of a single line."""
+    width = 0.0
+    for ch in text:
+        width += 2.0 if unicodedata.east_asian_width(ch) in ("W", "F") else 1.0
+    return width
+
+
+def _estimate_row_height(
+    ws: openpyxl.worksheet.worksheet.Worksheet, values: dict[int, object]
+) -> float:
+    """Estimate readable row height from wrapped text and target column widths."""
+    fallback_widths = {5: 18.0, 7: 44.0, 9: 26.0, 10: 34.0}
     max_lines = 1
-    for col_idx in (7, 10):
+    for col_idx, default_w in fallback_widths.items():
         text = normalize_text(values.get(col_idx))
         if not text:
             continue
+        col_dim = ws.column_dimensions.get(get_column_letter(col_idx))
+        col_width = (
+            float(col_dim.width)
+            if col_dim is not None and isinstance(col_dim.width, (int, float)) and col_dim.width > 0
+            else default_w
+        )
+        chars_per_line = max(10.0, col_width - 2.0)
         lines = 0
         for paragraph in text.split("\n"):
-            lines += max(1, (len(paragraph) + 39) // 40)
+            w = _display_width(paragraph)
+            lines += max(1, math.ceil(w / chars_per_line))
         max_lines = max(max_lines, lines)
-    return float(max(20, max_lines * 15 + 6))
+    return float(max(24.0, max_lines * 16.5 + 10.0))
+
+
+def _pick_primary_row_for_modify(
+    ws: openpyxl.worksheet.worksheet.Worksheet,
+    rows: list[int],
+    target_col: int,
+    merge_map: dict[tuple[int, int], tuple[int, int, int, int]],
+) -> int:
+    """Pick the primary visible row among repeated-ID rows for modification."""
+    for r in rows:
+        bounds = merge_map.get((r, target_col))
+        anchor_row, anchor_col = (
+            (bounds[1], bounds[0]) if bounds is not None else (r, target_col)
+        )
+        cell = ws.cell(anchor_row, anchor_col)
+        if normalize_text(cell.value).strip() != "" and not _is_white_font(cell.font):
+            return r
+    return rows[0]
 
 
 def _resolve_output_path(input_path: Path) -> Path:
@@ -778,15 +846,9 @@ def process_workbook(
             log(msg)
             continue
 
-        seen_anchors: set[tuple[int, int]] = set()
-        for r in rows:
-            bounds = merge_map.get((r, target_col))
-            anchor = (bounds[1], bounds[0]) if bounds is not None else (r, target_col)
-            if anchor in seen_anchors:
-                continue
-            seen_anchors.add(anchor)
-            apply_diff_to_cell(target_ws, r, target_col, old_text, new_text, merge_map)
-            modified_cells += 1
+        primary_row = _pick_primary_row_for_modify(target_ws, rows, target_col, merge_map)
+        apply_diff_to_cell(target_ws, primary_row, target_col, old_text, new_text, merge_map)
+        modified_cells += 1
 
     log(f"Step A 完成: 已更新并标记 {modified_cells} 个单元格 (跳过未勾选/无关列后累计跳过 {skipped_count} 条)")
 
@@ -842,7 +904,7 @@ def process_workbook(
                 warnings.append(msg)
                 log(msg)
                 continue
-            ordered_src_indices.extend(matches)
+            ordered_src_indices.append(matches[0])
 
         ordered_src_indices.sort()
 
@@ -892,10 +954,13 @@ def process_workbook(
                 cell.fill = copy(YELLOW_FILL)
 
             src_height = rec["row_height"]
+            estimated_height = _estimate_row_height(target_ws, values)
             if isinstance(src_height, (int, float)) and src_height > 0:
-                target_ws.row_dimensions[insert_idx].height = src_height
+                target_ws.row_dimensions[insert_idx].height = max(
+                    float(src_height), estimated_height
+                )
             else:
-                target_ws.row_dimensions[insert_idx].height = _estimate_row_height(values)
+                target_ws.row_dimensions[insert_idx].height = estimated_height
 
             added_count += 1
             log(
