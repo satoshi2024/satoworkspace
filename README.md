@@ -26,7 +26,7 @@ from openpyxl.cell.rich_text import CellRichText, TextBlock
 from openpyxl.cell.text import InlineFont
 from openpyxl.styles import Alignment, Border, Font, PatternFill
 from openpyxl.utils import get_column_letter, range_boundaries
-from openpyxl.worksheet.cell_range import CellRange
+from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
 from openpyxl.worksheet.merge import MergedCellRange
 
 
@@ -531,6 +531,36 @@ def insert_row_safely(
                 f"{get_column_letter(max_col)}{max_row + 1}"
             )
 
+    if ws.data_validations and ws.data_validations.dataValidation:
+        for dv in ws.data_validations.dataValidation:
+            if not dv.sqref or not dv.sqref.ranges:
+                continue
+            new_sqref = MultiCellRange()
+            for rng in list(dv.sqref.ranges):
+                if rng.min_row is None or rng.max_row is None:
+                    new_sqref.add(rng)
+                elif rng.min_row >= insert_idx:
+                    new_sqref.add(
+                        CellRange(
+                            min_col=rng.min_col,
+                            min_row=rng.min_row + 1,
+                            max_col=rng.max_col,
+                            max_row=rng.max_row + 1,
+                        )
+                    )
+                elif rng.min_row < insert_idx <= rng.max_row + 1:
+                    new_sqref.add(
+                        CellRange(
+                            min_col=rng.min_col,
+                            min_row=rng.min_row,
+                            max_col=rng.max_col,
+                            max_row=rng.max_row + 1,
+                        )
+                    )
+                else:
+                    new_sqref.add(rng)
+            dv.sqref = new_sqref
+
     return straddled_cols
 
 
@@ -735,6 +765,48 @@ def _estimate_row_height(
     return float(max(24.0, max_lines * 16.5 + 10.0))
 
 
+def _set_change_status_col_k(
+    ws: openpyxl.worksheet.worksheet.Worksheet,
+    row: int,
+    status_text: str,
+    merge_map: dict[tuple[int, int], tuple[int, int, int, int]],
+    fill: PatternFill | None = None,
+) -> None:
+    """Set Col K (11) status ('変更'/'追加'/'削除'), font color, alignment, and fill."""
+    col = 11
+    bounds = merge_map.get((row, col))
+    if bounds is not None:
+        min_col, min_row, max_col, max_row = bounds
+        anchor_row, anchor_col = min_row, min_col
+    else:
+        min_col, min_row, max_col, max_row = col, row, col, row
+        anchor_row, anchor_col = row, col
+
+    anchor_cell = ws.cell(anchor_row, anchor_col)
+    font_name = (anchor_cell.font.name if anchor_cell.font and anchor_cell.font.name else None) or "Meiryo UI"
+    font_size = (anchor_cell.font.size if anchor_cell.font and anchor_cell.font.size else None) or 10
+
+    anchor_cell.value = status_text
+    anchor_cell.font = Font(
+        name=font_name,
+        size=font_size,
+        bold=False,
+        italic=False,
+        color=BLACK_RGB,
+    )
+    align = copy(anchor_cell.alignment) if anchor_cell.alignment else Alignment()
+    if not align.horizontal:
+        align.horizontal = "center"
+    if not align.vertical:
+        align.vertical = "top"
+    anchor_cell.alignment = align
+
+    if fill is not None:
+        for r_idx in range(min_row, max_row + 1):
+            for c_idx in range(min_col, max_col + 1):
+                ws.cell(r_idx, c_idx).fill = copy(fill)
+
+
 def _pick_primary_row_for_modify(
     ws: openpyxl.worksheet.worksheet.Worksheet,
     rows: list[int],
@@ -867,6 +939,7 @@ def process_workbook(
 
     # Step A: Modifications
     modified_cells = 0
+    modified_ids_done: set[str] = set()
     for sum_row, nid, col_c, old_text, new_text in modify_tasks:
         target_col = col_map.get(col_c)
         if target_col is None:
@@ -882,6 +955,11 @@ def process_workbook(
         primary_row = _pick_primary_row_for_modify(target_ws, rows, target_col, merge_map)
         apply_diff_to_cell(target_ws, primary_row, target_col, old_text, new_text, merge_map)
         modified_cells += 1
+
+        if nid not in modified_ids_done:
+            modified_ids_done.add(nid)
+            k_row = _pick_primary_row_for_modify(target_ws, rows, 11, merge_map)
+            _set_change_status_col_k(target_ws, k_row, "変更", merge_map, fill=YELLOW_FILL)
 
     log(f"Step A 完成: 已更新并标记 {modified_cells} 个单元格 (跳过未勾选/无关列后累计跳过 {skipped_count} 条)")
 
@@ -899,6 +977,7 @@ def process_workbook(
             log(msg)
             continue
 
+        k_row = _pick_primary_row_for_modify(target_ws, rows, 11, merge_map)
         filled_cells: set[tuple[int, int]] = set()
         for r in rows:
             deleted_rows_count += 1
@@ -916,6 +995,7 @@ def process_workbook(
             cell = target_ws.cell(mr, mc)
             cell.fill = copy(GREY_FILL)
             _mask_white_font_for_grey_bg(cell)
+        _set_change_status_col_k(target_ws, k_row, "削除", merge_map, fill=GREY_FILL)
 
     log(f"Step B 完成: 已对 {len(deleted_ids_done)} 个删除 ID (共 {deleted_rows_count} 行) 的 F～M 列涂灰")
 
@@ -987,6 +1067,9 @@ def process_workbook(
                 else:
                     cell.value = val
                 cell.fill = copy(YELLOW_FILL)
+
+            if 11 not in straddled_cols:
+                _set_change_status_col_k(target_ws, insert_idx, "追加", {}, fill=YELLOW_FILL)
 
             src_height = rec["row_height"]
             estimated_height = _estimate_row_height(target_ws, values)
